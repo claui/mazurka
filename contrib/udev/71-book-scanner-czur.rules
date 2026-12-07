@@ -1,0 +1,11 @@
+# Czur book scanners (V4L)
+SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*", SUBSYSTEMS=="usb", \
+    ATTRS{idVendor}=="04fc", ATTRS{idProduct}=="6333", \
+    ATTR{name}=="QHD CAMERA: CZUR", \
+    ATTR{index}=="0"
+
+# Czur book scanners (raw USB device)
+SUBSYSTEM=="usb", \
+    ATTR{idVendor}=="04fc", ATTR{idProduct}=="6333", \
+    ATTR{product}=="QHD CAMERA", \
+    TAG+="uaccess"

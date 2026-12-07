@@ -1,0 +1,69 @@
+{
+  // See https://go.microsoft.com/fwlink/?LinkId=733558
+  // for the documentation about the tasks.json format
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Mazurka: Show usage help",
+      "type": "process",
+      "command": "uv",
+      "args": [
+        "run",
+        "poe",
+        "cli"
+      ],
+      "problemMatcher": [],
+      "group": "build",
+      "presentation": {
+        "clear": true,
+        "showReuseMessage": false
+      }
+    },
+    {
+      "label": "Mazurka: Install/update local dependencies",
+      "type": "process",
+      "command": "uv",
+      "args": [
+        "update"
+      ],
+      "problemMatcher": [],
+      "group": "build",
+      "presentation": {
+        "clear": true,
+        "showReuseMessage": false
+      }
+    },
+    {
+      "label": "Mazurka: Browse HTML documentation",
+      "type": "process",
+      "command": "uv",
+      "args": [
+        "run",
+        "poe",
+        "html"
+      ],
+      "problemMatcher": [],
+      "group": "build",
+      "presentation": {
+        "clear": true,
+        "showReuseMessage": false
+      }
+    },
+    {
+      "label": "Mazurka: Run static type checker",
+      "type": "process",
+      "command": "uv",
+      "args": [
+        "run",
+        "poe",
+        "typecheck"
+      ],
+      "problemMatcher": [],
+      "group": "test",
+      "presentation": {
+        "clear": true,
+        "showReuseMessage": false
+      }
+    }
+  ]
+}
