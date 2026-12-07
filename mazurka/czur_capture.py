@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+
+# pylint: disable=magic-value-comparison, missing-class-docstring, missing-function-docstring, too-complex, too-many-instance-attributes, too-many-locals, too-many-statements
+
 """Raw-USB capture driver for the CZUR ET24 Pro (04fc:6333) on Linux.
 
 Adapted from SilverGreen93/czur-scan-helper (czur/device.py + PROTOCOL.md),
@@ -29,12 +32,21 @@ CLI:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Generator, Iterable
+import contextlib
+import io
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import time
+from typing import Any, Literal, override
 
-import usb1
+
+from PIL import Image
+import usb1  # type: ignore
 
 VID, PID = 0x04FC, 0x6333
 IFACE_VC, IFACE_VS = 0, 1
@@ -68,7 +80,9 @@ FLAG_FID, FLAG_EOF, FLAG_STI, FLAG_ERR = 0x01, 0x02, 0x20, 0x40
 MIN_FRAME_BYTES = 5000
 
 
-def probe_block(fmt, frame, interval, frame_size, payload):
+def probe_block(
+    fmt: int, frame: int, interval: int, frame_size: int, payload: int
+) -> bytes:
     """26-byte UVC 1.0 VS_PROBE/COMMIT control block."""
     return struct.pack(
         '<HBB I HHHHH II',
@@ -86,7 +100,9 @@ def probe_block(fmt, frame, interval, frame_size, payload):
     )
 
 
-def still_block(fmt, frame, frame_size, payload):
+def still_block(
+    fmt: int, frame: int, frame_size: int, payload: int
+) -> bytes:
     """11-byte UVC VS_STILL_PROBE block."""
     return struct.pack('<BBB II', fmt, frame, 0, frame_size, payload)
 
@@ -98,64 +114,75 @@ PREVIEW_COMMIT = probe_block(1, 7, 500000, 1769472, ISO_PACKET)
 STILL = still_block(1, 1, 20668416, ISO_PACKET)
 
 
-def jpeg_size(data):
-    i, n = 2, len(data)
-    while i + 9 < n:
-        if data[i] != 0xFF:
-            i += 1
-            continue
-        marker = data[i + 1]
-        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
-            h = (data[i + 5] << 8) | data[i + 6]
-            w = (data[i + 7] << 8) | data[i + 8]
-            return w, h
-        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-            i += 2
-            continue
-        if i + 3 >= n:
-            break
-        seg = (data[i + 2] << 8) | data[i + 3]
-        if seg < 2:
-            break
-        i += 2 + seg
-    return None
-
-
 class Frame:
     __slots__ = ('data', 'is_still', 't')
 
-    def __init__(self, data, is_still, t):
+    def __init__(self, data: bytes, is_still: bool, t: float) -> None:
         self.data, self.is_still, self.t = data, is_still, t
 
     @property
-    def size(self):
-        return jpeg_size(self.data)
+    def size(self) -> tuple[int, int] | None:
+        return Image.open(io.BytesIO(self.data)).size
 
     @property
-    def valid(self):
+    def valid(self) -> bool:
         return (
             self.data[:2] == b'\xff\xd8'
             and self.data[-2:] == b'\xff\xd9'
         )
 
-    def label(self):
+    def label(self) -> str:
         wh = self.size
-        dim = '%dx%d' % wh if wh else 'unknown'
-        return '%s %s %d B%s' % (
-            'STILL' if self.is_still else 'preview',
-            dim,
-            len(self.data),
-            '' if self.valid else ' (INCOMPLETE)',
-        )
+        category = 'STILL' if self.is_still else 'preview'
+        dim = f'{wh[0]}×{wh[1]}' if wh else 'unknown'
+        extra_text = '' if self.valid else ' (INCOMPLETE)'
+        return f'{category} {dim} {len(self.data)} B{extra_text}'
+
+
+@contextlib.contextmanager
+def open_scanner(
+    vid: int = VID,
+    pid: int = PID,
+    frame_callback: Callable[[Frame], None] | None = None,
+) -> Generator[Scanner]:
+    ctx = usb1.USBContext()
+    if (h := ctx.openByVendorIDAndProductID(vid, pid)) is None:
+        ctx.close()
+        raise RuntimeError(f'no {vid:04x}:{pid:04x} found (lsusb?)')
+    try:
+        h.setAutoDetachKernelDriver(True)
+    # pylint: disable-next=no-member  # False positive
+    except usb1.USBErrorNotSupported:
+        pass
+    h.claimInterface(IFACE_VC)
+    h.claimInterface(IFACE_VS)
+
+    scanner = Scanner(ctx, h, frame_callback)
+    yield scanner
+    scanner.stop_stream()
+
+    for iface in (IFACE_VS, IFACE_VC):
+        try:
+            h.releaseInterface(iface)
+        except usb1.USBError:
+            pass
+    h.close()
+    ctx.close()
 
 
 class Scanner:
-    def __init__(self, vid=VID, pid=PID):
-        self.vid, self.pid = vid, pid
-        self.ctx = None
-        self.h = None
+    _pool: list[usb1.USBTransfer]
+
+    def __init__(
+        self,
+        ctx: usb1.USBContext,
+        h: usb1.USBDeviceHandle,
+        frame_callback: Callable[[Frame], None] | None,
+    ) -> None:
+        self.ctx = ctx
+        self.h = h
         self.streaming = False
-        self.frame_callback = None
+        self.frame_callback = frame_callback
         self.log_callback = None
         self._running = False
         self._pool = []
@@ -171,64 +198,25 @@ class Scanner:
             'stills': 0,
         }
 
-    def _log(self, msg):
+    def _log(self, msg: Any) -> None:
         if self.log_callback:
             self.log_callback(msg)
         else:
             print(msg, file=sys.stderr, flush=True)
 
-    def open(self):
-        ctx = usb1.USBContext()
-        h = ctx.openByVendorIDAndProductID(self.vid, self.pid)
-        if h is None:
-            ctx.close()
-            raise RuntimeError(
-                'no %04x:%04x found (lsusb?)' % (self.vid, self.pid)
-            )
-        self.ctx, self.h = ctx, h
-        try:
-            self.h.setAutoDetachKernelDriver(True)
-        except usb1.USBErrorNotSupported:
-            pass
-        self.h.claimInterface(IFACE_VC)
-        self.h.claimInterface(IFACE_VS)
-
-    def close(self):
-        if self.h is not None:
-            try:
-                self.stop_stream()
-            except Exception as e:
-                self._log('stop_stream failed: %r' % e)
-            for iface in (IFACE_VS, IFACE_VC):
-                try:
-                    self.h.releaseInterface(iface)
-                except usb1.USBError:
-                    pass
-            self.h.close()
-            self.h = None
-        if self.ctx is not None:
-            self.ctx.close()
-            self.ctx = None
-
-    def __enter__(self):
-        self.open()
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-        return False
-
-    def xu_write(self, cs, data):
+    def xu_write(self, cs: int, data: bytes) -> None:
         self.h.controlWrite(
             RT_SET, SET_CUR, cs << 8, XU1, data, timeout=2000
         )
 
-    def xu_read(self, cs, length):
-        return self.h.controlRead(
+    def xu_read(self, cs: int, length: int) -> bytes:
+        payload = self.h.controlRead(
             RT_GET, GET_CUR, cs << 8, XU1, length, timeout=2000
         )
+        assert isinstance(payload, bytes)
+        return payload
 
-    def identity(self):
+    def identity(self) -> dict[str, str]:
         model = self.xu_read(CS_MODEL, 5).decode('ascii', 'replace')
         fw = self.xu_read(CS_FIRMWARE, 29)[3:27].decode(
             'ascii', 'replace'
@@ -238,10 +226,10 @@ class Scanner:
         )
         return {'model': model, 'firmware': fw, 'serial': serial}
 
-    def trigger(self):
+    def trigger(self) -> None:
         self.xu_write(CS_TRIGGER, CMD_TRIGGER)
 
-    def start_stream(self, settle=1.5):
+    def start_stream(self, settle: float = 1.5) -> None:
         if self.streaming:
             return
         self.h.controlWrite(
@@ -291,29 +279,30 @@ class Scanner:
                 self.xu_write(cs, cmd)
             except usb1.USBError as e:
                 self._log(
-                    'housekeeping write CS %#x failed: %r' % (cs, e)
+                    f'housekeeping write CS {cs:#x} failed: {e!r}'
                 )
         self.pump(settle)
         if self.stats['bytes'] == 0:
             raise RuntimeError(
-                'stream up but no video arrived (negotiation rejected?)'
+                'stream is up but no video arrived (negotiation rejected?)'
             )
         self._log(
-            'stream up: %d packets, %.2f MB in %.1f s'
-            % (self.stats['packets'], self.stats['bytes'] / 1e6, settle)
+            f'stream is up: {self.stats["packets"]} packets, '
+            f'{self.stats["bytes"] / 1e6:.2f} MB in {settle:.1f} s'
         )
 
-    def stop_stream(self):
+    def stop_stream(self) -> None:
         if not self.streaming:
             return
         self._running = False
         for t in self._pool:
-            try:
-                if t.isSubmitted():
+            if t.isSubmitted():
+                try:
                     t.cancel()
-            except usb1.USBError:
-                pass
+                except usb1.USBError:
+                    pass
         deadline = time.time() + 1.0
+        # pylint: disable-next=while-used  # `while` is justified here
         while time.time() < deadline:
             if not any(t.isSubmitted() for t in self._pool):
                 break
@@ -324,58 +313,53 @@ class Scanner:
         try:
             self.h.setInterfaceAltSetting(IFACE_VS, 0)
         except usb1.USBError as e:
-            self._log('could not restore alt 0: %r' % e)
+            self._log(f'could not restore alt 0: {e!r}')
         self._pool = []
         self.streaming = False
 
-    def _on_transfer(self, transfer):
-        try:
-            for status, buf in transfer.iterISO():
-                if status != usb1.TRANSFER_COMPLETED or len(buf) < 2:
-                    continue
-                hlen, flags = buf[0], buf[1]
-                if hlen < 2 or hlen > len(buf):
-                    continue
-                self.stats['packets'] += 1
-                self.stats['bytes'] += len(buf) - hlen
-                if flags & FLAG_STI:
-                    self.stats['sti_packets'] += 1
-                    self._cur_sti = True
-                if flags & FLAG_ERR:
-                    self.stats['errors'] += 1
-                    self._saw_err = True
-                self._cur += buf[hlen:]
-                if flags & FLAG_EOF:
-                    if (
-                        len(self._cur) >= MIN_FRAME_BYTES
-                        and not self._saw_err
-                    ):
-                        frame = Frame(
-                            bytes(self._cur), self._cur_sti, time.time()
-                        )
-                        self.stats['frames'] += 1
-                        if frame.is_still:
-                            self.stats['stills'] += 1
-                        if self.frame_callback:
-                            try:
-                                self.frame_callback(frame)
-                            except Exception as e:
-                                self._log(
-                                    'frame_callback error: %r' % e
-                                )
-                    self._cur = bytearray()
-                    self._cur_sti = False
-                    self._saw_err = False
-        except Exception as e:
-            self._log('callback error: %r' % e)
+    def _on_transfer(self, transfer: usb1.USBTransfer) -> None:
+        for status, buf in transfer.iterISO():
+            # pylint: disable-next=no-member  # False positive
+            if status != usb1.TRANSFER_COMPLETED or len(buf) < 2:
+                continue
+            self._update_from_iso_transfer(buf)
+
         if self._running:
             try:
                 transfer.submit()
             except usb1.USBError:
                 pass
 
-    def pump(self, seconds):
+    def _update_from_iso_transfer(self, buf: bytes) -> None:
+        hlen, flags = buf[0], buf[1]
+        if hlen < 2 or hlen > len(buf):
+            return
+        self.stats['packets'] += 1
+        self.stats['bytes'] += len(buf) - hlen
+        if flags & FLAG_STI:
+            self.stats['sti_packets'] += 1
+            self._cur_sti = True
+        if flags & FLAG_ERR:
+            self.stats['errors'] += 1
+            self._saw_err = True
+        self._cur += buf[hlen:]
+        if flags & FLAG_EOF:
+            if len(self._cur) >= MIN_FRAME_BYTES and not self._saw_err:
+                frame = Frame(
+                    bytes(self._cur), self._cur_sti, time.time()
+                )
+                self.stats['frames'] += 1
+                if frame.is_still:
+                    self.stats['stills'] += 1
+                if self.frame_callback:
+                    self.frame_callback(frame)
+            self._cur = bytearray()
+            self._cur_sti = False
+            self._saw_err = False
+
+    def pump(self, seconds: float) -> None:
         deadline = time.time() + seconds
+        # pylint: disable-next=while-used  # `while` is justified here
         while time.time() < deadline:
             try:
                 self.ctx.handleEventsTimeout(0.02)
@@ -383,23 +367,25 @@ class Scanner:
                 break
 
 
-class ImvPreview:
+class ImvPreview(
+    contextlib.AbstractContextManager[Callable[[str, bytes], None]]
+):
     """Spawn imv window(s) on temp JPEGs, updated by atomic overwrite.
 
     imv auto-reloads a file when it is replaced, so no preview machinery lives
     here: just rewrite the temp JPEG with the latest frame's JPEG bytes.
     """
 
-    def __init__(self, which):
-        import subprocess
-        import tempfile
-
-        from PIL import Image
-
+    def __init__(self, which: Iterable[str]) -> None:
         self.dir = tempfile.mkdtemp(prefix='czur-imv-')
-        self.paths = {}
-        self.procs = []
-        for i, name in enumerate(which):
+        self.paths: dict[str, str | None] = {
+            name: None for name in which
+        }
+        self.procs: list[subprocess.Popen[bytes]] = []
+
+    @override
+    def __enter__(self) -> Callable[[str, bytes], None]:
+        for i, name in enumerate(self.paths):
             path = os.path.join(self.dir, name + '.jpg')
             Image.new('RGB', (1280, 720), (24, 24, 24)).save(
                 path, 'JPEG'
@@ -421,24 +407,22 @@ class ImvPreview:
                 )
             except OSError as e:
                 print(
-                    'warning: could not spawn imv (%r); preview disabled'
-                    % e,
+                    f'warning: could not spawn imv ({e!r}); preview disabled',
                     flush=True,
                 )
 
-    def update(self, name, data):
-        path = self.paths.get(name)
-        if not path:
+        return self.update
+
+    def update(self, name: str, data: bytes) -> None:
+        if not (path := self.paths.get(name)):
             return
         tmp = path + '.tmp'
         with open(tmp, 'wb') as f:
             f.write(data)
         os.replace(tmp, path)
 
-    def close(self):
-        import shutil
-        import subprocess
-
+    @override
+    def __exit__(self, *_: Any) -> Literal[False]:
         for pr in self.procs:
             try:
                 pr.terminate()
@@ -453,6 +437,7 @@ class ImvPreview:
                 except OSError:
                     pass
         shutil.rmtree(self.dir, ignore_errors=True)
+        return False
 
 
 def cli(*_args: str) -> None:
@@ -495,99 +480,97 @@ def cli(*_args: str) -> None:
 
     pending = []
 
-    def on_frame(frame):
-        pending.append(
-            frame
-        )  # lightweight: all I/O happens in the main loop
+    def on_frame(frame: Frame) -> None:
+        pending.append(frame)
 
-    with Scanner() as s:
-        s.frame_callback = on_frame
+    def _preview() -> contextlib.AbstractContextManager[
+        Callable[[str, bytes], None]
+    ]:
+        if args.no_preview:
+            return contextlib.nullcontext(lambda _name, _data: None)
+        return ImvPreview(['last'] + (['live'] if args.live else []))
+
+    with open_scanner(frame_callback=on_frame) as s:
         if args.cmd == 'identity':
             print(s.identity())
             return
         s.start_stream()
 
-        preview = (
-            None
-            if args.no_preview
-            else ImvPreview(['last'] + (['live'] if args.live else []))
-        )
-        left = args.left_page
-        last_pair = None
-        saved = 0
-
-        def save(frame, name):
+        def save(frame: Frame, name: str) -> None:
             path = os.path.join(args.outdir, name)
             with open(path, 'wb') as f:
                 f.write(frame.data)
-            print('%s -> %s' % (frame.label(), path), flush=True)
+            print(f'{frame.label()} -> {path}', flush=True)
 
-        def handle(frame):
-            nonlocal left, last_pair, saved
-            if not frame.is_still:
-                if preview and args.live:
-                    preview.update('live', frame.data)
-                return
-            wh = frame.size
-            dim = '%dx%d' % wh if wh else 'unk'
-            area = wh[0] * wh[1] if wh else 0
-            if area > 8_000_000:  # full-resolution document frame
-                L, R = left, left + 1
-                save(frame, 'page_%03d_%03d_%s.jpg' % (L, R, dim))
-                if preview:
-                    preview.update('last', frame.data)
-                last_pair = (L, R)
-                left += 2
-            else:  # preview-resolution laser / deskew-guide frame
-                L, R = last_pair if last_pair else (left, left + 1)
-                save(
-                    frame,
-                    '.page_%03d_%03d_deskew_guides_%s.jpg'
-                    % (L, R, dim),
-                )
-            saved += 1
+        with _preview() as update_preview:
+            left = args.left_page
+            last_pair = None
+            saved = 0
 
-        print(
-            'Streaming. First spread = pages %d/%d. Press the pedal to capture. Ctrl-C to stop.'
-            % (left, left + 1),
-            flush=True,
-        )
-        t0 = time.time()
-        triggered = False
-        try:
-            while True:
-                s.pump(0.2)
-                while pending:
-                    handle(pending.pop(0))
-                el = time.time() - t0
+            def handle(frame: Frame) -> None:
+                nonlocal left, last_pair, saved
+                if not frame.is_still:
+                    if args.live:
+                        update_preview('live', frame.data)
+                    return
+                wh = frame.size
+                dim = f'{wh[0]}×{wh[1]}' if wh else 'unk'
                 if (
-                    args.cmd == 'trigger'
-                    and not triggered
-                    and el >= args.delay
-                ):
-                    print(
-                        '>> sending software scan trigger', flush=True
+                    wh[0] * wh[1] if wh else 0
+                ) > 8_000_000:  # full-resolution document frame
+                    l, r = left, left + 1
+                    save(frame, f'page_{l:03d}_{r:03d}_{dim}.jpg')
+                    update_preview('last', frame.data)
+                    last_pair = (l, r)
+                    left += 2
+                else:  # preview-resolution laser / deskew-guide frame
+                    l, r = last_pair if last_pair else (left, left + 1)
+                    save(
+                        frame,
+                        f'.page_{l:03d}_{r:03d}_deskew_guides_{dim}.jpg',
                     )
-                    s.trigger()
-                    triggered = True
-                if args.secs and el >= args.secs:
-                    break
-                if (
-                    args.cmd == 'trigger'
-                    and triggered
-                    and el >= args.delay + 6
-                ):
-                    break
-        except KeyboardInterrupt:
-            pass
-        finally:
-            while pending:
-                handle(pending.pop(0))
-            print('stats:', s.stats, flush=True)
+                saved += 1
+
+            l, r = left, left + 1
             print(
-                'saved %d still(s); next left page = %d'
-                % (saved, left),
+                f'Streaming. First spread = pages {l}/{r}. '
+                'Press the pedal to capture. Ctrl-C to stop.',
                 flush=True,
             )
-            if preview:
-                preview.close()
+            t0 = time.time()
+            triggered = False
+            with contextlib.suppress(KeyboardInterrupt):
+                # pylint: disable-next=while-used  # `while` is justified here
+                while True:
+                    s.pump(0.2)
+                    for frame in pending:
+                        handle(frame)
+                    pending.clear()
+                    el = time.time() - t0
+                    if (
+                        args.cmd == 'trigger'
+                        and not triggered
+                        and el >= args.delay
+                    ):
+                        print(
+                            '>> sending software scan trigger',
+                            flush=True,
+                        )
+                        s.trigger()
+                        triggered = True
+                    if args.secs and el >= args.secs:
+                        break
+                    if (
+                        args.cmd == 'trigger'
+                        and triggered
+                        and el >= args.delay + 6
+                    ):
+                        break
+            for frame in pending:
+                handle(frame)
+            pending.clear()
+            print('stats:', s.stats, flush=True)
+            print(
+                f'saved {saved} still(s); next left page = {left}',
+                flush=True,
+            )
