@@ -112,6 +112,11 @@ xfail_strict = true
 [tool.ruff]
 line-length = 72
 
+[tool.ruff.lint]
+# This project uses Pylint for historical reasons, so neuter Ruff linting.
+# Use Ruff for formatting only.
+select = []
+
 [tool.ruff.format]
 quote-style = "single"
 
