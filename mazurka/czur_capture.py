@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Generator, Iterable
 import contextlib
+from contextlib import closing
 import io
 import os
 import shutil
@@ -122,7 +123,10 @@ class Frame:
 
     @property
     def size(self) -> tuple[int, int] | None:
-        return Image.open(io.BytesIO(self.data)).size
+        with contextlib.suppress(OSError):
+            with Image.open(io.BytesIO(self.data)) as image:
+                return image.size
+        return None
 
     @property
     def valid(self) -> bool:
@@ -140,34 +144,41 @@ class Frame:
 
 
 @contextlib.contextmanager
+def _temporarily_claiming_interface(
+    iface: int, handle: usb1.USBDeviceHandle
+) -> Generator[None]:
+    # pylint: disable-next=no-member  # False positive
+    with contextlib.suppress(usb1.USBErrorNotSupported):
+        handle.setAutoDetachKernelDriver(True)
+    handle.claimInterface(iface)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(usb1.USBError):
+            handle.releaseInterface(iface)
+
+
+@contextlib.contextmanager
 def open_scanner(
     vid: int = VID,
     pid: int = PID,
     frame_callback: Callable[[Frame], None] | None = None,
 ) -> Generator[Scanner]:
-    ctx = usb1.USBContext()
-    if (h := ctx.openByVendorIDAndProductID(vid, pid)) is None:
-        ctx.close()
-        raise RuntimeError(f'no {vid:04x}:{pid:04x} found (lsusb?)')
-    try:
-        h.setAutoDetachKernelDriver(True)
-    # pylint: disable-next=no-member  # False positive
-    except usb1.USBErrorNotSupported:
-        pass
-    h.claimInterface(IFACE_VC)
-    h.claimInterface(IFACE_VS)
-
-    scanner = Scanner(ctx, h, frame_callback)
-    yield scanner
-    scanner.stop_stream()
-
-    for iface in (IFACE_VS, IFACE_VC):
-        try:
-            h.releaseInterface(iface)
-        except usb1.USBError:
-            pass
-    h.close()
-    ctx.close()
+    with (
+        closing(usb1.USBContext()) as ctx,
+        closing(ctx.openByVendorIDAndProductID(vid, pid)) as h,
+    ):
+        if h is None:
+            raise RuntimeError(f'no {vid:04x}:{pid:04x} found (lsusb?)')
+        with (
+            _temporarily_claiming_interface(IFACE_VC, h),
+            _temporarily_claiming_interface(IFACE_VS, h),
+        ):
+            scanner = Scanner(ctx, h, frame_callback)
+            try:
+                yield scanner
+            finally:
+                scanner.stop_stream()
 
 
 class Scanner:
@@ -296,11 +307,9 @@ class Scanner:
             return
         self._running = False
         for t in self._pool:
-            if t.isSubmitted():
-                try:
+            with contextlib.suppress(usb1.USBError):
+                if t.isSubmitted():
                     t.cancel()
-                except usb1.USBError:
-                    pass
         deadline = time.time() + 1.0
         # pylint: disable-next=while-used  # `while` is justified here
         while time.time() < deadline:
@@ -514,7 +523,7 @@ def cli(*_args: str) -> None:
                         update_preview('live', frame.data)
                     return
                 wh = frame.size
-                dim = f'{wh[0]}×{wh[1]}' if wh else 'unk'
+                dim = f'{wh[0]}x{wh[1]}' if wh else 'unk'
                 if (
                     wh[0] * wh[1] if wh else 0
                 ) > 8_000_000:  # full-resolution document frame
