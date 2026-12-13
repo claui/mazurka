@@ -180,6 +180,79 @@ def open_scanner(
                 scanner.stop_stream()
 
 
+class FrameReassembler:
+    """Reassemble UVC isochronous payloads into frames.
+
+    Runs in the pumping thread, never in the libusb callback, so frame
+    delivery and any user-callback exception propagate normally instead of
+    escaping a ctypes thunk. The callback only enqueues raw payload copies.
+    """
+
+    def __init__(
+        self, on_frame: Callable[[Frame], None] | None
+    ) -> None:
+        self._on_frame = on_frame
+        self._queue: deque[bytes] = deque()
+        self._cur = bytearray()
+        self._cur_sti = False
+        self._saw_err = False
+        self.stats = {
+            'packets': 0,
+            'bytes': 0,
+            'sti_packets': 0,
+            'errors': 0,
+            'frames': 0,
+            'stills': 0,
+        }
+
+    def enqueue(self, buf: bytes) -> None:
+        """Top half of handling an incoming chunk of frame data.
+
+        Does nothing except enqueue the chunk. The :py:meth:`.drain`
+        method (the bottom half), which has the actual processing logic,
+        can be called from a safer context where raising errors is less
+        risky.
+        """
+        self._queue.append(buf)
+
+    def drain(self) -> None:
+        """Bottom half that handles a previously :py:meth:`.enqueue`\\ d chunk.
+
+        Designed to be called from a context where raising errors is
+        acceptable, e.g. the main thread.
+        """
+        for buf in self._queue:
+            self._feed(buf)
+        self._queue.clear()
+
+    def _feed(self, buf: bytes) -> None:
+        hlen, flags = buf[0], buf[1]
+        if hlen < 2 or hlen > len(buf):
+            return
+        self.stats['packets'] += 1
+        self.stats['bytes'] += len(buf) - hlen
+        if flags & FLAG_STI:
+            self.stats['sti_packets'] += 1
+            self._cur_sti = True
+        if flags & FLAG_ERR:
+            self.stats['errors'] += 1
+            self._saw_err = True
+        self._cur += buf[hlen:]
+        if flags & FLAG_EOF:
+            if len(self._cur) >= MIN_FRAME_BYTES and not self._saw_err:
+                frame = Frame(
+                    bytes(self._cur), self._cur_sti, time.time()
+                )
+                self.stats['frames'] += 1
+                if frame.is_still:
+                    self.stats['stills'] += 1
+                if self._on_frame:
+                    self._on_frame(frame)
+            self._cur = bytearray()
+            self._cur_sti = False
+            self._saw_err = False
+
+
 class Scanner:
     _pool: list[usb1.USBTransfer]
 
@@ -192,21 +265,14 @@ class Scanner:
         self.ctx = ctx
         self.h = h
         self.streaming = False
-        self.frame_callback = frame_callback
         self.log_callback = None
         self._running = False
         self._pool = []
-        self._cur = bytearray()
-        self._cur_sti = False
-        self._saw_err = False
-        self.stats = {
-            'packets': 0,
-            'bytes': 0,
-            'sti_packets': 0,
-            'errors': 0,
-            'frames': 0,
-            'stills': 0,
-        }
+        self._reassembler = FrameReassembler(frame_callback)
+
+    @property
+    def stats(self) -> dict[str, int]:
+        return self._reassembler.stats
 
     def _log(self, msg: Any) -> None:
         if self.log_callback:
@@ -326,44 +392,19 @@ class Scanner:
         self.streaming = False
 
     def _on_transfer(self, transfer: usb1.USBTransfer) -> None:
-        for status, buf in transfer.iterISO():
-            # pylint: disable-next=no-member  # False positive
-            if status != usb1.TRANSFER_COMPLETED or len(buf) < 2:
-                continue
-            self._update_from_iso_transfer(buf)
+        # Buffer-only: copy payloads into the reassembler queue. All parsing
+        # and frame delivery happen in pump(), outside the ctypes callback.
+        # The copy is required because iterISO buffers are reused on resubmit.
+        with contextlib.suppress(usb1.USBError):
+            for status, buf in transfer.iterISO():
+                # pylint: disable-next=no-member  # False positive
+                if status != usb1.TRANSFER_COMPLETED or len(buf) < 2:
+                    continue
+                self._reassembler.enqueue(bytes(buf))
 
         if self._running:
-            try:
+            with contextlib.suppress(usb1.USBError):
                 transfer.submit()
-            except usb1.USBError:
-                pass
-
-    def _update_from_iso_transfer(self, buf: bytes) -> None:
-        hlen, flags = buf[0], buf[1]
-        if hlen < 2 or hlen > len(buf):
-            return
-        self.stats['packets'] += 1
-        self.stats['bytes'] += len(buf) - hlen
-        if flags & FLAG_STI:
-            self.stats['sti_packets'] += 1
-            self._cur_sti = True
-        if flags & FLAG_ERR:
-            self.stats['errors'] += 1
-            self._saw_err = True
-        self._cur += buf[hlen:]
-        if flags & FLAG_EOF:
-            if len(self._cur) >= MIN_FRAME_BYTES and not self._saw_err:
-                frame = Frame(
-                    bytes(self._cur), self._cur_sti, time.time()
-                )
-                self.stats['frames'] += 1
-                if frame.is_still:
-                    self.stats['stills'] += 1
-                if self.frame_callback:
-                    self.frame_callback(frame)
-            self._cur = bytearray()
-            self._cur_sti = False
-            self._saw_err = False
 
     def pump(self, seconds: float) -> None:
         deadline = time.time() + seconds
@@ -373,6 +414,7 @@ class Scanner:
                 self.ctx.handleEventsTimeout(0.02)
             except usb1.USBError:
                 break
+            self._reassembler.drain()
 
 
 class ImvPreview(
