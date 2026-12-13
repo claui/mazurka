@@ -32,6 +32,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from collections.abc import Callable, Generator, Iterable
 import contextlib
 from contextlib import closing
@@ -164,13 +165,11 @@ def open_scanner(
     pid: int = PID,
     frame_callback: Callable[[Frame], None] | None = None,
 ) -> Generator[Scanner]:
-    with (
-        closing(usb1.USBContext()) as ctx,
-        closing(ctx.openByVendorIDAndProductID(vid, pid)) as h,
-    ):
-        if h is None:
+    with closing(usb1.USBContext()) as ctx:
+        if (h := ctx.openByVendorIDAndProductID(vid, pid)) is None:
             raise RuntimeError(f'no {vid:04x}:{pid:04x} found (lsusb?)')
         with (
+            closing(h),
             _temporarily_claiming_interface(IFACE_VC, h),
             _temporarily_claiming_interface(IFACE_VS, h),
         ):
