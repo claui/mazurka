@@ -21,12 +21,18 @@ Requires python-libusb1 (usb1). Needs access to /dev/bus/usb/BBB/DDD
 (udev rule or root). While running, uvcvideo is detached and /dev/video*
 disappears; it is restored on close.
 
-CLI:
-    identity                 print model / firmware / serial
-    stream [--secs N]        stream preview; save every STI still to outdir;
-                             press the pedal / base button to capture
-    trigger [--secs N]       stream and send a software scan trigger after 3 s
-                             (tests the capture path without the pedal)
+CLI
+---
+
+==================  ===========
+Subcommand          Description
+==================  ===========
+identity            print model / firmware / serial
+stream [--secs N]   stream preview; save every STI still to outdir;
+                    press the pedal / base button to capture
+trigger [--secs N]  stream and send a software scan trigger after 3 s
+                    (tests the capture path without the pedal)
+==================  ===========
 """
 
 from __future__ import annotations
