@@ -10,7 +10,6 @@ import fire  # type: ignore
 
 from . import (
     __version__,
-    czur_capture,
     fire_workarounds,
     identity,
     stream,
@@ -27,17 +26,14 @@ logger = get_logger(__name__)
 def run(*args: str) -> None:
     """Runs the command line interface."""
     with _cli_context(*args) as combined_args:
-        czur_capture.cli(*combined_args)
-        # Split up `czur_capture` if it makes sense. For example:
-        #
-        # fire.Fire(
-        #     {
-        #         'identity': identity.cli,
-        #         'stream': stream.Cli,
-        #         'trigger': trigger.Cli,
-        #     },
-        #     command=combined_args,
-        # )
+        fire.Fire(
+            {
+                'identity': identity.cli,
+                'stream': stream.cli,
+                'trigger': trigger.cli,
+            },
+            command=combined_args,
+        )
 
 
 @contextmanager
@@ -50,7 +46,7 @@ def _cli_context(*args: str) -> Generator[list[str], None, NoReturn]:
     fire_workarounds.apply()
     try:
         yield combined_args
-    except CliError as e:
+    except (CliError, RuntimeError) as e:
         if debugMode:
             raise e
         logger.error(e)
