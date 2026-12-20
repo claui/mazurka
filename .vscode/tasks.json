@@ -20,6 +20,26 @@
       }
     },
     {
+      "label": "Mazurka: Identify scanner",
+      "type": "process",
+      "command": "uv",
+      "args": [
+        "run",
+        "poe",
+        "cli",
+        "identity"
+      ],
+      "problemMatcher": [],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "presentation": {
+        "clear": true,
+        "showReuseMessage": false
+      }
+    },
+    {
       "label": "Mazurka: Install/update local dependencies",
       "type": "process",
       "command": "uv",
